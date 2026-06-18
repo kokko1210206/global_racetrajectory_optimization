@@ -511,6 +511,22 @@ spline_data_opt = np.column_stack((spline_lengths_opt, coeffs_x_opt, coeffs_y_op
 traj_race_cl = np.vstack((trajectory_opt, trajectory_opt[0, :]))
 traj_race_cl[-1, 0] = np.sum(spline_data_opt[:, 0])  # set correct length
 
+# OSM_TO_RACELINE: the standard TUM exporter rebuilds a position-only spline
+# after the dynamic NLP. That spline can violate wall and v^2*kappa constraints
+# that the NLP itself satisfied. For AWSIM, export the dense collocation
+# trajectory produced inside opt_mintime so the optimized and deployed
+# trajectories are the same object.
+_nlp_dense_path = os.path.join(file_paths["mintime_export"], "traj_nlp_dense.csv")
+if (opt_type == "mintime"
+        and pars["optim_opts"].get("tire_model") == "awsim_skid"
+        and os.path.isfile(_nlp_dense_path)):
+    traj_race_cl = np.atleast_2d(np.loadtxt(_nlp_dense_path, delimiter=",", skiprows=1))
+    if pars["optim_opts"].get("lap1_mode", None) is None:
+        trajectory_opt = traj_race_cl[:-1, :]
+    else:
+        trajectory_opt = traj_race_cl
+    print("INFO: Using direct NLP mesh trajectory; no final spline reconstruction")
+
 # print end time
 print("INFO: Runtime from import to final trajectory was %.2fs" % (time.perf_counter() - t_start))
 
@@ -580,5 +596,3 @@ helper_funcs_glob.src.result_plots.result_plots(plot_opts=plot_opts,
                                                 bound1_interp=bound1,
                                                 bound2_interp=bound2,
                                                 trajectory=trajectory_opt)
-
-

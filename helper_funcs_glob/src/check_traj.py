@@ -132,7 +132,7 @@ def check_traj(reftrack: np.ndarray,
     # CHECK FINAL TRAJECTORY FOR MAXIMUM VELOCITY ----------------------------------------------------------------------
     # ------------------------------------------------------------------------------------------------------------------
 
-    if np.any(trajectory[:, 5] > v_max + 0.1):
+    if v_max is not None and np.any(trajectory[:, 5] > v_max + 0.1):
         print("WARNING: Maximum velocity of final trajectory exceeds the maximal velocity of the vehicle: %.2fm/s!"
               % np.amax(trajectory[:, 5]))
 

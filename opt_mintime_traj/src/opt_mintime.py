@@ -123,6 +123,19 @@ def opt_mintime(reftrack: np.ndarray,
     w_tr_left_interp = ca.interpolant('w_tr_left_interp', 'linear', [steps], w_tr_left_cl)
     w_tr_right_interp = ca.interpolant('w_tr_right_interp', 'linear', [steps], w_tr_right_cl)
 
+    # OSM_TO_RACELINE: exact AWSIM occupancy-grid distance field.  The
+    # cross-section corridor remains a useful initial geometric bound, while
+    # this SDF is the authoritative non-convex wall constraint.
+    ref_x_interp = ca.interpolant(
+        'ref_x_interp', 'linear', [steps], np.append(reftrack[:, 0], reftrack[0, 0]))
+    ref_y_interp = ca.interpolant(
+        'ref_y_interp', 'linear', [steps], np.append(reftrack[:, 1], reftrack[0, 1]))
+    norm_x_interp = ca.interpolant(
+        'norm_x_interp', 'linear', [steps], np.append(normvectors[:, 0], normvectors[0, 0]))
+    norm_y_interp = ca.interpolant(
+        'norm_y_interp', 'linear', [steps], np.append(normvectors[:, 1], normvectors[0, 1]))
+    wall_clearance_interp = None
+
     # describe friction coefficients from friction map with linear equations or gaussian basis functions
     if pars["optim_opts"]["var_friction"] is not None:
         w_mue_fl, w_mue_fr, w_mue_rl, w_mue_rr, center_dist = opt_mintime_traj.src. \
@@ -284,6 +297,16 @@ def opt_mintime(reftrack: np.ndarray,
     # extract vehicle and tire parameters
     veh = pars["vehicle_params_mintime"]
     tire = pars["tire_params_mintime"]
+    # OSM_TO_RACELINE_AWSIM_SKID_MODEL
+    use_awsim_skid = pars["optim_opts"].get("tire_model") == "awsim_skid"
+    # OSM_TO_RACELINE_CLOSED_LOOP_CONSTRAINTS
+    closed_loop = pars["optim_opts"].get("closed_loop_constraints", {})
+    if closed_loop.get("wall_sdf_npz"):
+        _wall_sdf = np.load(closed_loop["wall_sdf_npz"])
+        wall_clearance_interp = ca.interpolant(
+            'wall_clearance_interp', 'linear',
+            [_wall_sdf["x_grid"], _wall_sdf["y_grid"]],
+            _wall_sdf["values"])
 
     # general constants
     g = pars["veh_params"]["g"]
@@ -330,35 +353,68 @@ def opt_mintime(reftrack: np.ndarray,
     f_z_rl = f_zstat_rl + f_zlift_rl + f_zdyn_rl
     f_z_rr = f_zstat_rr + f_zlift_rr + f_zdyn_rr
 
-    # slip angles [rad]
-    alpha_fl = delta - ca.atan((v * ca.sin(beta) + veh["wheelbase_front"] * omega_z) /
-                               (v * ca.cos(beta) - 0.5 * veh["track_width_front"] * omega_z))
-    alpha_fr = delta - ca.atan((v * ca.sin(beta) + veh["wheelbase_front"] * omega_z) /
-                               (v * ca.cos(beta) + 0.5 * veh["track_width_front"] * omega_z))
-    alpha_rl = ca.atan((-v * ca.sin(beta) + veh["wheelbase_rear"] * omega_z) /
-                       (v * ca.cos(beta) - 0.5 * veh["track_width_rear"] * omega_z))
-    alpha_rr = ca.atan((-v * ca.sin(beta) + veh["wheelbase_rear"] * omega_z) /
-                       (v * ca.cos(beta) + 0.5 * veh["track_width_rear"] * omega_z))
+    if use_awsim_skid:
+        # Public AWSIM AccelVehicle model:
+        #   F_cancel = -skidding_cancel_rate * sprung_mass * v_lateral / fixed_delta_time
+        # WheelCollider native tire friction is not part of this model.  Drive and
+        # brake commands are distributed equally to all four contact points.
+        skid_gain = veh["skidding_cancel_rate"] / veh["fixed_delta_time"]
 
-    # lateral tire forces [N]
-    f_y_fl = (pars["optim_opts"]["mue"] * f_z_fl * (1 + tire["eps_front"] * f_z_fl / tire["f_z0"])
-              * ca.sin(tire["C_front"] * ca.atan(tire["B_front"] * alpha_fl - tire["E_front"]
-                                                 * (tire["B_front"] * alpha_fl - ca.atan(tire["B_front"] * alpha_fl)))))
-    f_y_fr = (pars["optim_opts"]["mue"] * f_z_fr * (1 + tire["eps_front"] * f_z_fr / tire["f_z0"])
-              * ca.sin(tire["C_front"] * ca.atan(tire["B_front"] * alpha_fr - tire["E_front"]
-                                                 * (tire["B_front"] * alpha_fr - ca.atan(tire["B_front"] * alpha_fr)))))
-    f_y_rl = (pars["optim_opts"]["mue"] * f_z_rl * (1 + tire["eps_rear"] * f_z_rl / tire["f_z0"])
-              * ca.sin(tire["C_rear"] * ca.atan(tire["B_rear"] * alpha_rl - tire["E_rear"]
-                                                * (tire["B_rear"] * alpha_rl - ca.atan(tire["B_rear"] * alpha_rl)))))
-    f_y_rr = (pars["optim_opts"]["mue"] * f_z_rr * (1 + tire["eps_rear"] * f_z_rr / tire["f_z0"])
-              * ca.sin(tire["C_rear"] * ca.atan(tire["B_rear"] * alpha_rr - tire["E_rear"]
-                                                * (tire["B_rear"] * alpha_rr - ca.atan(tire["B_rear"] * alpha_rr)))))
+        v_x_fl = v * ca.cos(beta) - 0.5 * veh["track_width_front"] * omega_z
+        v_x_fr = v * ca.cos(beta) + 0.5 * veh["track_width_front"] * omega_z
+        v_y_front = v * ca.sin(beta) + veh["wheelbase_front"] * omega_z
+        v_y_rear = v * ca.sin(beta) - veh["wheelbase_rear"] * omega_z
 
-    # longitudinal tire forces [N]
-    f_x_fl = 0.5 * f_drive * veh["k_drive_front"] + 0.5 * f_brake * veh["k_brake_front"] - f_xroll_fl
-    f_x_fr = 0.5 * f_drive * veh["k_drive_front"] + 0.5 * f_brake * veh["k_brake_front"] - f_xroll_fr
-    f_x_rl = 0.5 * f_drive * (1 - veh["k_drive_front"]) + 0.5 * f_brake * (1 - veh["k_brake_front"]) - f_xroll_rl
-    f_x_rr = 0.5 * f_drive * (1 - veh["k_drive_front"]) + 0.5 * f_brake * (1 - veh["k_brake_front"]) - f_xroll_rr
+        v_lat_fl = -v_x_fl * ca.sin(delta) + v_y_front * ca.cos(delta)
+        v_lat_fr = -v_x_fr * ca.sin(delta) + v_y_front * ca.cos(delta)
+        v_lat_rl = v_y_rear
+        v_lat_rr = v_y_rear
+
+        sprung_mass_fl = f_zstat_fl / g
+        sprung_mass_fr = f_zstat_fr / g
+        sprung_mass_rl = f_zstat_rl / g
+        sprung_mass_rr = f_zstat_rr / g
+
+        f_y_fl = -skid_gain * sprung_mass_fl * v_lat_fl
+        f_y_fr = -skid_gain * sprung_mass_fr * v_lat_fr
+        f_y_rl = -skid_gain * sprung_mass_rl * v_lat_rl
+        f_y_rr = -skid_gain * sprung_mass_rr * v_lat_rr
+
+        f_x_each = 0.25 * (f_drive + f_brake)
+        f_x_fl = f_x_each
+        f_x_fr = f_x_each
+        f_x_rl = f_x_each
+        f_x_rr = f_x_each
+    else:
+        # slip angles [rad]
+        alpha_fl = delta - ca.atan((v * ca.sin(beta) + veh["wheelbase_front"] * omega_z) /
+                                   (v * ca.cos(beta) - 0.5 * veh["track_width_front"] * omega_z))
+        alpha_fr = delta - ca.atan((v * ca.sin(beta) + veh["wheelbase_front"] * omega_z) /
+                                   (v * ca.cos(beta) + 0.5 * veh["track_width_front"] * omega_z))
+        alpha_rl = ca.atan((-v * ca.sin(beta) + veh["wheelbase_rear"] * omega_z) /
+                           (v * ca.cos(beta) - 0.5 * veh["track_width_rear"] * omega_z))
+        alpha_rr = ca.atan((-v * ca.sin(beta) + veh["wheelbase_rear"] * omega_z) /
+                           (v * ca.cos(beta) + 0.5 * veh["track_width_rear"] * omega_z))
+
+        # lateral tire forces [N]
+        f_y_fl = (pars["optim_opts"]["mue"] * f_z_fl * (1 + tire["eps_front"] * f_z_fl / tire["f_z0"])
+                  * ca.sin(tire["C_front"] * ca.atan(tire["B_front"] * alpha_fl - tire["E_front"]
+                                                     * (tire["B_front"] * alpha_fl - ca.atan(tire["B_front"] * alpha_fl)))))
+        f_y_fr = (pars["optim_opts"]["mue"] * f_z_fr * (1 + tire["eps_front"] * f_z_fr / tire["f_z0"])
+                  * ca.sin(tire["C_front"] * ca.atan(tire["B_front"] * alpha_fr - tire["E_front"]
+                                                     * (tire["B_front"] * alpha_fr - ca.atan(tire["B_front"] * alpha_fr)))))
+        f_y_rl = (pars["optim_opts"]["mue"] * f_z_rl * (1 + tire["eps_rear"] * f_z_rl / tire["f_z0"])
+                  * ca.sin(tire["C_rear"] * ca.atan(tire["B_rear"] * alpha_rl - tire["E_rear"]
+                                                    * (tire["B_rear"] * alpha_rl - ca.atan(tire["B_rear"] * alpha_rl)))))
+        f_y_rr = (pars["optim_opts"]["mue"] * f_z_rr * (1 + tire["eps_rear"] * f_z_rr / tire["f_z0"])
+                  * ca.sin(tire["C_rear"] * ca.atan(tire["B_rear"] * alpha_rr - tire["E_rear"]
+                                                    * (tire["B_rear"] * alpha_rr - ca.atan(tire["B_rear"] * alpha_rr)))))
+
+        # longitudinal tire forces [N]
+        f_x_fl = 0.5 * f_drive * veh["k_drive_front"] + 0.5 * f_brake * veh["k_brake_front"] - f_xroll_fl
+        f_x_fr = 0.5 * f_drive * veh["k_drive_front"] + 0.5 * f_brake * veh["k_brake_front"] - f_xroll_fr
+        f_x_rl = 0.5 * f_drive * (1 - veh["k_drive_front"]) + 0.5 * f_brake * (1 - veh["k_brake_front"]) - f_xroll_rl
+        f_x_rr = 0.5 * f_drive * (1 - veh["k_drive_front"]) + 0.5 * f_brake * (1 - veh["k_brake_front"]) - f_xroll_rr
 
     # longitudinal acceleration [m/s²]
     ax = (f_x_rl + f_x_rr + (f_x_fl + f_x_fr) * ca.cos(delta) - (f_y_fl + f_y_fr) * ca.sin(delta)
@@ -434,7 +490,7 @@ def opt_mintime(reftrack: np.ndarray,
                                     + ((f_x_fr - f_x_fl) * ca.cos(delta)
                                        + (f_y_fl - f_y_fr) * ca.sin(delta)) * veh["track_width_front"] / 2
                                     + ((f_y_fl + f_y_fr) * ca.cos(delta)
-                                       + (f_x_fl + f_x_fr) * ca.sin(delta)) * veh["track_width_front"])
+                                       + (f_x_fl + f_x_fr) * ca.sin(delta)) * veh["wheelbase_front"])
 
     dn = sf * v * ca.sin(xi + beta)
 
@@ -479,8 +535,10 @@ def opt_mintime(reftrack: np.ndarray,
     # CONTROL BOUNDARIES -----------------------------------------------------------------------------------------------
     # ------------------------------------------------------------------------------------------------------------------
 
-    delta_min = -veh["delta_max"] / delta_s         # min. steer angle [rad]
-    delta_max = veh["delta_max"] / delta_s          # max. steer angle [rad]
+    _actual_steer_angle_limit = float(closed_loop.get(
+        "actual_steer_angle_limit_rad", veh["delta_max"]))
+    delta_min = -_actual_steer_angle_limit / delta_s  # actual tire angle [rad]
+    delta_max = _actual_steer_angle_limit / delta_s   # actual tire angle [rad]
     f_drive_min = 0.0                               # min. longitudinal drive force [N]
     f_drive_max = veh["f_drive_max"] / f_drive_s    # max. longitudinal drive force [N]
     f_brake_min = -veh["f_brake_max"] / f_brake_s   # min. longitudinal brake force [N]
@@ -492,12 +550,17 @@ def opt_mintime(reftrack: np.ndarray,
     # STATE BOUNDARIES -------------------------------------------------------------------------------------------------
     # ------------------------------------------------------------------------------------------------------------------
 
-    v_min = 1.0 / v_s                               # min. velocity [m/s]
-    v_max = pars["veh_params"]["v_max"] / v_s       # max. velocity [m/s]
+    _is_lap1 = pars["optim_opts"].get("lap1_mode", None) is not None
+    _v_min_mps = (closed_loop.get("lap1_v_min_mps", 1.0) if _is_lap1
+                  else closed_loop.get("periodic_v_min_mps", 1.0)
+                  + closed_loop.get("minimum_speed_numerical_margin_mps", 0.0))
+    v_min = float(_v_min_mps) / v_s                 # hard minimum velocity [m/s]
+    v_max = (np.inf if pars["veh_params"]["v_max"] is None
+             else pars["veh_params"]["v_max"] / v_s)  # None = no velocity cap
     beta_min = -0.5 * np.pi / beta_s                # min. side slip angle [rad]
     beta_max = 0.5 * np.pi / beta_s                 # max. side slip angle [rad]
-    omega_z_min = - 0.5 * np.pi / omega_z_s         # min. yaw rate [rad/s]
-    omega_z_max = 0.5 * np.pi / omega_z_s           # max. yaw rate [rad/s]
+    omega_z_min = (-np.inf if use_awsim_skid else -0.5 * np.pi / omega_z_s)  # no published AWSIM yaw-rate cap
+    omega_z_max = (np.inf if use_awsim_skid else 0.5 * np.pi / omega_z_s)  # no published AWSIM yaw-rate cap
     xi_min = - 0.5 * np.pi / xi_s                   # min. relative angle to tangent on reference line [rad]
     xi_max = 0.5 * np.pi / xi_s                     # max. relative angle to tangent on reference line [rad]
 
@@ -525,6 +588,42 @@ def opt_mintime(reftrack: np.ndarray,
 
     # longitudinal and lateral acceleration [m/s²]
     f_a = ca.Function('f_a', [x, u], [ax, ay], ['x', 'u'], ['ax', 'ay'])
+
+
+    # Geometric normal acceleration of the driven path. The velocity-heading
+    # angle is reference_heading + xi + beta, therefore its time derivative is
+    # omega_z + beta_dot. This is the quantity used by MPC's v^2*kappa cap.
+    ay_path = v * (omega_z + dbeta / sf)
+    f_ay_path = ca.Function(
+        'f_ay_path', [x, u, kappa], [ay_path],
+        ['x', 'u', 'kappa'], ['ay_path'])
+
+    def _dense_trajectory_sample(X_local, U_local, idx):
+        """Map one NLP state directly into the trajectory CSV contract."""
+        v_local = X_local[0] * v_s
+        beta_local = X_local[1] * beta_s
+        n_local = X_local[3] * n_s
+        xi_local = X_local[4] * xi_s
+        rx = norm_x_interp(idx)
+        ry = norm_y_interp(idx)
+        tx = -ry
+        ty = rx
+        center_x = ref_x_interp(idx) - n_local * rx
+        center_y = ref_y_interp(idx) - n_local * ry
+        c_xi = ca.cos(xi_local)
+        s_xi = ca.sin(xi_local)
+        body_forward_x = c_xi * tx - s_xi * rx
+        body_forward_y = c_xi * ty - s_xi * ry
+        body_left_x = -s_xi * tx - c_xi * rx
+        body_left_y = -s_xi * ty - c_xi * ry
+        velocity_x = ca.cos(beta_local) * body_forward_x + ca.sin(beta_local) * body_left_x
+        velocity_y = ca.cos(beta_local) * body_forward_y + ca.sin(beta_local) * body_left_y
+        psi_velocity = ca.atan2(velocity_y, velocity_x)
+        ax_local, _ = f_a(X_local, U_local)
+        path_ay_local = f_ay_path(X_local, U_local, kappa_interp(idx))
+        kappa_path_local = path_ay_local / ca.fmax(v_local * v_local, 1e-6)
+        return ca.vertcat(
+            center_x, center_y, psi_velocity, kappa_path_local, v_local, ax_local)
 
     if pars["pwr_params_mintime"]["pwr_behavior"]:
 
@@ -559,12 +658,108 @@ def opt_mintime(reftrack: np.ndarray,
     # initialize control vectors (for regularization)
     delta_p = []
     F_p = []
+    dense_traj_opt = []
+    mesh_states = []
+    mesh_controls = []
+
+    # OSM_TO_RACELINE_LAP1_MODE
+    # lap1_mode: None for the stock periodic lap; otherwise a dict with
+    #   v0 [m/s], n0 [m] (optional), xi0 [rad] (optional) and
+    #   boundary_state_file: JSON [v, beta, omega_z, n, xi] dumped by the
+    #   periodic solve (physical units), used as the terminal target.
+    lap1_opts = pars["optim_opts"].get("lap1_mode", None)
+    lap1_end_state = None
+    if lap1_opts:
+        import json as _lap1_json
+        with open(lap1_opts["boundary_state_file"]) as _lap1_f:
+            lap1_end_state = _lap1_json.load(_lap1_f)
+
+    # ------------------------------------------------------------------------
+    # OSM_TO_RACELINE: rigorous vehicle-shape + attitude corridor constraint.
+    # The stock corridor keeps the CoG at a constant half-width (width_opt/2)
+    # from each boundary, ignoring the body rectangle and its relative yaw xi
+    # (a state). When yaw_aware_corridor is enabled every rectangle corner
+    # (front/rear overhang lf/lr from the CoG, half-width fp_w/2) is kept inside
+    # the corridor at the ACTUAL attitude xi, so the front-corner poke on corner
+    # entry/exit is handled inside the optimisation. A robust back-off folds in
+    # the closed-loop tracking yaw error (footprint_yaw_backoff_deg) and lateral
+    # tracking error (footprint_lat_backoff_m). Disabled -> identical stock box.
+    yaw_aware = bool(closed_loop.get(
+        "yaw_aware_corridor",
+        pars["optim_opts"].get("yaw_aware_corridor", False)))
+    fp_w = float(pars["optim_opts"].get("footprint_width_m",
+                                        pars["veh_params"]["width"]))
+    fp_lf = float(pars["optim_opts"].get("footprint_lf_m",
+                                         pars["veh_params"]["length"] / 2.0))
+    fp_lr = float(pars["optim_opts"].get("footprint_lr_m",
+                                         pars["veh_params"]["length"] / 2.0))
+    fp_lat_backoff = float(closed_loop.get(
+        "footprint_lat_backoff_m",
+        pars["optim_opts"].get("footprint_lat_backoff_m", 0.0)))
+    fp_yaw_backoff = np.deg2rad(float(closed_loop.get(
+        "footprint_yaw_backoff_deg",
+        pars["optim_opts"].get("footprint_yaw_backoff_deg", 0.0))))
+    # body-frame vertices: a = longitudinal (+front), b = lateral (+left).
+    # Prefer the exact convex AWSIM collider; retain the rectangle as fallback.
+    fp_vertices = closed_loop.get("footprint_vertices_forward_left_m", None)
+    fp_corners = ([(float(a), float(b)) for a, b in fp_vertices] if fp_vertices
+                  else [(fp_lf, fp_w / 2.0), (fp_lf, -fp_w / 2.0),
+                        (-fp_lr, fp_w / 2.0), (-fp_lr, -fp_w / 2.0)])
+    # SDF sufficient condition: the centre must stay one footprint circumradius
+    # plus the closed-loop lateral reserve away from every occupied cell. This
+    # is orientation-independent and therefore also covers the yaw reserve,
+    # with one smooth wall constraint per state instead of thousands.
+    fp_wall_radius = max(np.hypot(a, b) for a, b in fp_corners)
+    # per-corner robust back-off: |d/dxi (a sin xi + b cos xi)| <= sqrt(a^2+b^2),
+    # so over +/- yaw error each corner shifts at most sqrt(a^2+b^2)*yaw_backoff.
+    fp_backoff = [fp_lat_backoff + np.hypot(a, b) * fp_yaw_backoff
+                  for (a, b) in fp_corners]
+    # corridor box back-off: true half-width when the shape constraint is active
+    # (the corners add the xi-dependent part), else the stock proxy width_opt/2.
+    center_corridor_preinflated = bool(
+        closed_loop.get("center_corridor_preinflated", False))
+    corridor_backoff = (
+        0.0 if center_corridor_preinflated
+        else max(abs(b) for _, b in fp_corners) if yaw_aware
+        else pars["optim_opts"]["width_opt"] / 2.0)
+
+    def _append_footprint_constraints(Xk_local, idx):
+        """Keep every body-rectangle corner inside the corridor at attitude xi."""
+        if not yaw_aware:
+            return
+        n_phys = Xk_local[3] * n_s
+        xi_phys = Xk_local[4] * xi_s
+        s_xi = ca.sin(xi_phys)
+        c_xi = ca.cos(xi_phys)
+        wl = float(w_tr_left_interp(idx))
+        wr = float(w_tr_right_interp(idx))
+        if center_corridor_preinflated:
+            g.append(n_phys)
+            lbg.append([-wr])
+            ubg.append([wl])
+            return
+        for (a, b), bo in zip(fp_corners, fp_backoff):
+            lateral = n_phys + a * s_xi + b * c_xi
+            g.append(lateral)
+            lbg.append([-wr + bo])
+            ubg.append([wl - bo])
+        if wall_clearance_interp is not None:
+            # TUM's normalized normal points right. Positive n points left.
+            rx = norm_x_interp(idx)
+            ry = norm_y_interp(idx)
+            ref_x = ref_x_interp(idx)
+            ref_y = ref_y_interp(idx)
+            center_x = ref_x - n_phys * rx
+            center_y = ref_y - n_phys * ry
+            g.append(wall_clearance_interp(ca.vertcat(center_x, center_y)))
+            lbg.append([fp_wall_radius + fp_lat_backoff])
+            ubg.append([np.inf])
 
     # boundary constraint: lift initial conditions
     Xk = ca.MX.sym('X0', nx)
     w.append(Xk)
-    n_min = (-w_tr_right_interp(0) + pars["optim_opts"]["width_opt"] / 2) / n_s
-    n_max = (w_tr_left_interp(0) - pars["optim_opts"]["width_opt"] / 2) / n_s
+    n_min = (-w_tr_right_interp(0) + corridor_backoff) / n_s
+    n_max = (w_tr_left_interp(0) - corridor_backoff) / n_s
     n_min = n_min.__float__()
     n_max = n_max.__float__()
     if pars["pwr_params_mintime"]["pwr_behavior"]:
@@ -607,10 +802,25 @@ def opt_mintime(reftrack: np.ndarray,
         ubg.append([0])
 
     else:
-        lbw.append([v_min, beta_min, omega_z_min, n_min, xi_min])
-        ubw.append([v_max, beta_max, omega_z_max, n_max, xi_max])
-        w0.append([v_guess, 0.0, 0.0, 0.0, 0.0])
+        if lap1_opts:  # OSM_TO_RACELINE_LAP1_MODE
+            # standing start: v floors at the model's v_min (1 m/s); n0 is
+            # clamped into the track bounds at s=0.
+            _lap1_x0 = [max(float(lap1_opts.get("v0", 1.0)) / v_s, v_min),
+                        0.0,
+                        0.0,
+                        min(max(float(lap1_opts.get("n0", lap1_end_state[3])) / n_s,
+                                n_min), n_max),
+                        float(lap1_opts.get("xi0", 0.0)) / xi_s]
+            lbw.append(_lap1_x0)
+            ubw.append(_lap1_x0)
+            w0.append(_lap1_x0)
+        else:
+            lbw.append([v_min, beta_min, omega_z_min, n_min, xi_min])
+            ubw.append([v_max, beta_max, omega_z_max, n_max, xi_max])
+            w0.append([v_guess, 0.0, 0.0, 0.0, 0.0])
     x_opt.append(Xk * x_s)
+    _append_footprint_constraints(Xk, 0)
+    mesh_states.append(Xk)
 
     # loop along the racetrack and formulate path constraints & system dynamic
     # retrieve step-sizes of optimization along reference line
@@ -622,6 +832,7 @@ def opt_mintime(reftrack: np.ndarray,
         lbw.append([delta_min, f_drive_min, f_brake_min, gamma_y_min])
         ubw.append([delta_max, f_drive_max, f_brake_max, gamma_y_max])
         w0.append([0.0] * nu)
+        mesh_controls.append(Uk)
 
         # add decision variables for the state at collocation points
         Xc = []
@@ -657,6 +868,27 @@ def opt_mintime(reftrack: np.ndarray,
             lbg.append([0.0] * nx)
             ubg.append([0.0] * nx)
 
+            # Enforce the complete closed-loop contract inside every interval,
+            # not only at mesh nodes. Otherwise the continuous trajectory can
+            # dip below the minimum speed or cross a wall between nodes.
+            if use_awsim_skid:
+                g.append(Xc[j - 1][0])
+                lbg.append([v_min])
+                ubg.append([v_max])
+                _append_footprint_constraints(Xc[j - 1], k + tau[j])
+                if closed_loop.get("ay_max_mps2") is not None:
+                    _ay_max_col = (
+                        float(closed_loop["ay_max_mps2"])
+                        * float(closed_loop.get("ay_constraint_margin", 1.0)))
+                    _, _ay_force_col = f_a(Xc[j - 1], Uk)
+                    _ay_path_col = f_ay_path(Xc[j - 1], Uk, kappa_col)
+                    g.append(_ay_force_col)
+                    lbg.append([-_ay_max_col])
+                    ubg.append([_ay_max_col])
+                    g.append(_ay_path_col)
+                    lbg.append([-_ay_max_col])
+                    ubg.append([_ay_max_col])
+
             # add contribution to the end state
             Xk_end = Xk_end + D[j] * Xc[j - 1]
 
@@ -678,8 +910,8 @@ def opt_mintime(reftrack: np.ndarray,
         # add new decision variables for state at end of the collocation interval
         Xk = ca.MX.sym('X_' + str(k + 1), nx)
         w.append(Xk)
-        n_min = (-w_tr_right_interp(k + 1) + pars["optim_opts"]["width_opt"] / 2.0) / n_s
-        n_max = (w_tr_left_interp(k + 1) - pars["optim_opts"]["width_opt"] / 2.0) / n_s
+        n_min = (-w_tr_right_interp(k + 1) + corridor_backoff) / n_s
+        n_max = (w_tr_left_interp(k + 1) - corridor_backoff) / n_s
         n_min = n_min.__float__()
         n_max = n_max.__float__()
         if pars["pwr_params_mintime"]["pwr_behavior"]:
@@ -700,10 +932,14 @@ def opt_mintime(reftrack: np.ndarray,
             ubw.append([v_max, beta_max, omega_z_max, n_max, xi_max])
             w0.append([v_guess, 0.0, 0.0, 0.0, 0.0])
 
+        # rigorous footprint + attitude corridor constraint at this station
+        _append_footprint_constraints(Xk, k + 1)
+
         # add equality constraint
         g.append(Xk_end - Xk)
         lbg.append([0.0] * nx)
         ubg.append([0.0] * nx)
+        mesh_states.append(Xk)
 
         # get tire forces
         f_x_flk, f_x_frk, f_x_rlk, f_x_rrk = f_fx(Xk, Uk)
@@ -713,53 +949,55 @@ def opt_mintime(reftrack: np.ndarray,
         # get accelerations (longitudinal + lateral)
         axk, ayk = f_a(Xk, Uk)
 
-        # path constraint: limitied engine power
-        g.append(Xk[0] * Uk[1])
-        lbg.append([-np.inf])
-        ubg.append([veh["power_max"] / (f_drive_s * v_s)])
+        # path constraint: limited engine power (disabled when None)
+        if veh["power_max"] is not None:
+            g.append(Xk[0] * Uk[1])
+            lbg.append([-np.inf])
+            ubg.append([veh["power_max"] / (f_drive_s * v_s)])
 
-        # get constant friction coefficient
-        if pars["optim_opts"]["var_friction"] is None:
-            mue_fl = pars["optim_opts"]["mue"]
-            mue_fr = pars["optim_opts"]["mue"]
-            mue_rl = pars["optim_opts"]["mue"]
-            mue_rr = pars["optim_opts"]["mue"]
+        if not use_awsim_skid:
+            # get constant friction coefficient
+            if pars["optim_opts"]["var_friction"] is None:
+                mue_fl = pars["optim_opts"]["mue"]
+                mue_fr = pars["optim_opts"]["mue"]
+                mue_rl = pars["optim_opts"]["mue"]
+                mue_rr = pars["optim_opts"]["mue"]
 
-        # calculate variable friction coefficients along the reference line (regression with linear equations)
-        elif pars["optim_opts"]["var_friction"] == "linear":
-            # friction coefficient for each tire
-            mue_fl = w_mue_fl[k + 1, 0] * Xk[3] * n_s + w_mue_fl[k + 1, 1]
-            mue_fr = w_mue_fr[k + 1, 0] * Xk[3] * n_s + w_mue_fr[k + 1, 1]
-            mue_rl = w_mue_rl[k + 1, 0] * Xk[3] * n_s + w_mue_rl[k + 1, 1]
-            mue_rr = w_mue_rr[k + 1, 0] * Xk[3] * n_s + w_mue_rr[k + 1, 1]
+            # calculate variable friction coefficients along the reference line (regression with linear equations)
+            elif pars["optim_opts"]["var_friction"] == "linear":
+                # friction coefficient for each tire
+                mue_fl = w_mue_fl[k + 1, 0] * Xk[3] * n_s + w_mue_fl[k + 1, 1]
+                mue_fr = w_mue_fr[k + 1, 0] * Xk[3] * n_s + w_mue_fr[k + 1, 1]
+                mue_rl = w_mue_rl[k + 1, 0] * Xk[3] * n_s + w_mue_rl[k + 1, 1]
+                mue_rr = w_mue_rr[k + 1, 0] * Xk[3] * n_s + w_mue_rr[k + 1, 1]
 
-        # calculate variable friction coefficients along the reference line (regression with gaussian basis functions)
-        elif pars["optim_opts"]["var_friction"] == "gauss":
-            # gaussian basis functions
-            sigma = 2.0 * center_dist[k + 1, 0]
-            n_gauss = pars["optim_opts"]["n_gauss"]
-            n_q = np.linspace(-n_gauss, n_gauss, 2 * n_gauss + 1) * center_dist[k + 1, 0]
+            # calculate variable friction coefficients along the reference line (regression with gaussian basis functions)
+            elif pars["optim_opts"]["var_friction"] == "gauss":
+                # gaussian basis functions
+                sigma = 2.0 * center_dist[k + 1, 0]
+                n_gauss = pars["optim_opts"]["n_gauss"]
+                n_q = np.linspace(-n_gauss, n_gauss, 2 * n_gauss + 1) * center_dist[k + 1, 0]
 
-            gauss_basis = []
-            for i in range(2 * n_gauss + 1):
-                gauss_basis.append(ca.exp(-(Xk[3] * n_s - n_q[i]) ** 2 / (2 * (sigma ** 2))))
-            gauss_basis = ca.vertcat(*gauss_basis)
+                gauss_basis = []
+                for i in range(2 * n_gauss + 1):
+                    gauss_basis.append(ca.exp(-(Xk[3] * n_s - n_q[i]) ** 2 / (2 * (sigma ** 2))))
+                gauss_basis = ca.vertcat(*gauss_basis)
 
-            mue_fl = ca.dot(w_mue_fl[k + 1, :-1], gauss_basis) + w_mue_fl[k + 1, -1]
-            mue_fr = ca.dot(w_mue_fr[k + 1, :-1], gauss_basis) + w_mue_fr[k + 1, -1]
-            mue_rl = ca.dot(w_mue_rl[k + 1, :-1], gauss_basis) + w_mue_rl[k + 1, -1]
-            mue_rr = ca.dot(w_mue_rr[k + 1, :-1], gauss_basis) + w_mue_rr[k + 1, -1]
+                mue_fl = ca.dot(w_mue_fl[k + 1, :-1], gauss_basis) + w_mue_fl[k + 1, -1]
+                mue_fr = ca.dot(w_mue_fr[k + 1, :-1], gauss_basis) + w_mue_fr[k + 1, -1]
+                mue_rl = ca.dot(w_mue_rl[k + 1, :-1], gauss_basis) + w_mue_rl[k + 1, -1]
+                mue_rr = ca.dot(w_mue_rr[k + 1, :-1], gauss_basis) + w_mue_rr[k + 1, -1]
 
-        else:
-            raise ValueError("No friction coefficients are available!")
+            else:
+                raise ValueError("No friction coefficients are available!")
 
-        # path constraint: Kamm's Circle for each wheel
-        g.append(((f_x_flk / (mue_fl * f_z_flk)) ** 2 + (f_y_flk / (mue_fl * f_z_flk)) ** 2))
-        g.append(((f_x_frk / (mue_fr * f_z_frk)) ** 2 + (f_y_frk / (mue_fr * f_z_frk)) ** 2))
-        g.append(((f_x_rlk / (mue_rl * f_z_rlk)) ** 2 + (f_y_rlk / (mue_rl * f_z_rlk)) ** 2))
-        g.append(((f_x_rrk / (mue_rr * f_z_rrk)) ** 2 + (f_y_rrk / (mue_rr * f_z_rrk)) ** 2))
-        lbg.append([0.0] * 4)
-        ubg.append([1.0] * 4)
+            # path constraint: Kamm's Circle for each wheel
+            g.append(((f_x_flk / (mue_fl * f_z_flk)) ** 2 + (f_y_flk / (mue_fl * f_z_flk)) ** 2))
+            g.append(((f_x_frk / (mue_fr * f_z_frk)) ** 2 + (f_y_frk / (mue_fr * f_z_frk)) ** 2))
+            g.append(((f_x_rlk / (mue_rl * f_z_rlk)) ** 2 + (f_y_rlk / (mue_rl * f_z_rlk)) ** 2))
+            g.append(((f_x_rrk / (mue_rr * f_z_rrk)) ** 2 + (f_y_rrk / (mue_rr * f_z_rrk)) ** 2))
+            lbg.append([0.0] * 4)
+            ubg.append([1.0] * 4)
 
         # path constraint: lateral wheel load transfer
         g.append(((f_y_flk + f_y_frk) * ca.cos(Uk[0] * delta_s) + f_y_rlk + f_y_rrk
@@ -776,9 +1014,20 @@ def opt_mintime(reftrack: np.ndarray,
         # path constraint: actor dynamic
         if k > 0:
             sigma = (1 - kappa_interp(k) * Xk[3] * n_s) / (Xk[0] * v_s)
-            g.append((Uk - w[1 + (k - 1) * (nx - nx_pwr)]) / (h[k - 1] * sigma))
-            lbg.append([delta_min / (veh["t_delta"]), -np.inf, f_brake_min / (veh["t_brake"]), -np.inf])
-            ubg.append([delta_max / (veh["t_delta"]), f_drive_max / (veh["t_drive"]), np.inf, np.inf])
+            actor_rate = (Uk - w[1 + (k - 1) * (nx - nx_pwr)]) / (h[k - 1] * sigma)
+            if use_awsim_skid:
+                # AWSIM publishes a steering-rate limit, but no drive/brake
+                # actuator time constants.  Keep the physical steering limit
+                # without dividing the unknown longitudinal constants by zero.
+                g.append(actor_rate[0])
+                _steer_rate_limit = float(closed_loop.get(
+                    "steer_rate_limit_radps", veh["steer_rate_limit"]))
+                lbg.append([-_steer_rate_limit / delta_s])
+                ubg.append([_steer_rate_limit / delta_s])
+            else:
+                g.append(actor_rate)
+                lbg.append([delta_min / (veh["t_delta"]), -np.inf, f_brake_min / (veh["t_brake"]), -np.inf])
+                ubg.append([delta_max / (veh["t_delta"]), f_drive_max / (veh["t_drive"]), np.inf, np.inf])
 
         # path constraint: safe trajectories with acceleration ellipse
         if pars["optim_opts"]["safe_traj"]:
@@ -788,6 +1037,23 @@ def opt_mintime(reftrack: np.ndarray,
                      + (ayk / pars["optim_opts"]["ay_safe"]) ** 2)
             lbg.append([0.0] * 2)
             ubg.append([1.0] * 2)
+
+        # OSM_TO_RACELINE: independent closed-loop lateral-acceleration cap.
+        # This is intentionally not a friction ellipse: the public AWSIM skid
+        # model has no combined-slip circle, while MPC still needs a trackable
+        # lateral-acceleration contract.
+        if use_awsim_skid and closed_loop.get("ay_max_mps2") is not None:
+            _ay_max = (
+                float(closed_loop["ay_max_mps2"])
+                * float(closed_loop.get("ay_constraint_margin", 1.0)))
+            g.append(ayk)
+            lbg.append([-_ay_max])
+            ubg.append([_ay_max])
+            # Match racing_mpc_ros's v^2*kappa path-speed cap. omega_z alone is
+            # insufficient when the velocity side-slip angle beta changes.
+            g.append(f_ay_path(Xk, Uk, kappa_interp(k)))
+            lbg.append([-_ay_max])
+            ubg.append([_ay_max])
 
         # append controls (for regularization)
         delta_p.append(Uk[0] * delta_s)
@@ -807,12 +1073,26 @@ def opt_mintime(reftrack: np.ndarray,
             batt.p_losses_opt.extend(batt.f_nlp(Xk, Uk))
             radiators.temps_opt.extend(radiators.f_nlp(Xk, Uk))
 
-    # boundary constraint: start states = final states
-    g.append(w[0] - Xk)
-    if pars["pwr_params_mintime"]["pwr_behavior"]:
+    if lap1_opts:  # OSM_TO_RACELINE_LAP1_MODE
+        # boundary constraint: final state = periodic raceline state at the
+        # start line (small scaled-unit tolerances keep IPOPT comfortable).
+        _lap1_xT = np.array([lap1_end_state[0] / v_s,
+                             lap1_end_state[1] / beta_s,
+                             lap1_end_state[2] / omega_z_s,
+                             lap1_end_state[3] / n_s,
+                             lap1_end_state[4] / xi_s])
+        g.append(Xk[:5] - ca.DM(_lap1_xT))
+        _lap1_tol = np.array([0.02, 0.05, 0.05, 0.01, 0.02])
+        lbg.append((-_lap1_tol).tolist())
+        ubg.append(_lap1_tol.tolist())
+    elif pars["pwr_params_mintime"]["pwr_behavior"]:
+        # boundary constraint: start states = final states
+        g.append(w[0] - Xk)
         lbg.append([0.0, 0.0, 0.0, 0.0, 0.0, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf])
         ubg.append([0.0, 0.0, 0.0, 0.0, 0.0, np.inf, np.inf, np.inf, np.inf, np.inf, np.inf])
     else:
+        # boundary constraint: start states = final states
+        g.append(w[0] - Xk)
         lbg.append([0.0, 0.0, 0.0, 0.0, 0.0])
         ubg.append([0.0, 0.0, 0.0, 0.0, 0.0])
 
@@ -821,22 +1101,91 @@ def opt_mintime(reftrack: np.ndarray,
         g.append(ca.sum1(ca.vertcat(*ec_opt)) / 3600000.0)
         lbg.append([0])
         ubg.append([pars["optim_opts"]["energy_limit"]])
+    if use_awsim_skid:
+        # Build the exact state/control pairing exported to the MPC. Periodic
+        # nodes use the incoming interval control, including U[-1] at X0; the
+        # standing-start path uses U0 at X0. Every exported channel is therefore
+        # constrained as the same object that the final validator will read.
+        if lap1_opts:
+            _export_pairs = [(mesh_states[0], mesh_controls[0], 0)]
+        else:
+            _export_pairs = [(mesh_states[0], mesh_controls[-1], 0)]
+        _export_pairs.extend(
+            (mesh_states[i], mesh_controls[i - 1], i)
+            for i in range(1, N + 1))
+        _ay_export_limit = (
+            float(closed_loop.get("ay_max_mps2", np.inf))
+            * float(closed_loop.get("ay_constraint_margin", 1.0)))
+        _reference_rate_limit = (
+            float(closed_loop.get(
+                "steer_rate_limit_radps", veh["steer_rate_limit"]))
+            * float(closed_loop.get("reference_steer_rate_margin", 1.0)))
+        _reference_angle_limit = float(closed_loop.get(
+            "actual_steer_angle_limit_rad", veh["delta_max"]))
+        _previous_export = None
+        for _state_export, _control_export, _index_export in _export_pairs:
+            _sample_export = _dense_trajectory_sample(
+                _state_export, _control_export, _index_export)
+            dense_traj_opt.append(_sample_export)
+            _path_ay_export = _sample_export[3] * _sample_export[4] ** 2
+            _, _force_ay_export = f_a(_state_export, _control_export)
+            g.append(_path_ay_export)
+            lbg.append([-_ay_export_limit])
+            ubg.append([_ay_export_limit])
+            g.append(_force_ay_export)
+            lbg.append([-_ay_export_limit])
+            ubg.append([_ay_export_limit])
+            _reference_delta_export = ca.atan(
+                veh["wheelbase"] * _sample_export[3])
+            g.append(_reference_delta_export)
+            lbg.append([-_reference_angle_limit])
+            ubg.append([_reference_angle_limit])
+            if _previous_export is not None:
+                _ds_export = ca.sqrt(
+                    (_sample_export[0] - _previous_export[0]) ** 2
+                    + (_sample_export[1] - _previous_export[1]) ** 2)
+                _dkappa_ds_export = (
+                    _sample_export[3] - _previous_export[3]
+                ) / (_ds_export + 1e-9)
+                _ddelta_ds_export = (
+                    veh["wheelbase"]
+                    / (1.0 + (veh["wheelbase"] * _previous_export[3]) ** 2)
+                    * _dkappa_ds_export)
+                g.append(_ddelta_ds_export * _previous_export[4])
+                lbg.append([-_reference_rate_limit])
+                ubg.append([_reference_rate_limit])
+            _previous_export = _sample_export
 
     # formulate differentiation matrix (for regularization)
     diff_matrix = np.eye(N)
     for i in range(N - 1):
         diff_matrix[i, i + 1] = -1.0
-    diff_matrix[N - 1, 0] = -1.0
+    if not lap1_opts:  # OSM_TO_RACELINE_LAP1_MODE
+        diff_matrix[N - 1, 0] = -1.0
+
+    # OSM_TO_RACELINE: arc-length-normalised regularisation (point-count
+    # invariant). The stock term sum_i (du_i)^2 scales with grid spacing. Use
+    # w_i = h_ref / h_i so the discrete sum approximates
+    # h_ref * integral((du/ds)^2 ds). A fixed h_ref=2 m preserves the original
+    # 2 m-grid tuning when the solve grid becomes finer or locally non-uniform;
+    # penalty_delta / penalty_F therefore keep their original physical meaning.
+    if bool(pars["optim_opts"].get("reg_arclength_norm", False)):
+        h_seg = np.diff(s_opt)
+        h_ref = float(pars["optim_opts"].get(
+            "reg_arclength_ref_step_m", pars["stepsize_opts"]["stepsize_reg"]))
+        reg_w = ca.DM(h_ref / np.maximum(h_seg, 1e-6))
+    else:
+        reg_w = ca.DM(np.ones(N))
 
     # regularization (delta)
     delta_p = ca.vertcat(*delta_p)
-    Jp_delta = ca.mtimes(ca.MX(diff_matrix), delta_p)
-    Jp_delta = ca.dot(Jp_delta, Jp_delta)
+    d_delta = ca.mtimes(ca.MX(diff_matrix), delta_p)
+    Jp_delta = ca.dot(d_delta, reg_w * d_delta)
 
     # regularization (f_drive + f_brake)
     F_p = ca.vertcat(*F_p)
-    Jp_f = ca.mtimes(ca.MX(diff_matrix), F_p)
-    Jp_f = ca.dot(Jp_f, Jp_f)
+    d_F = ca.mtimes(ca.MX(diff_matrix), F_p)
+    Jp_f = ca.dot(d_F, reg_w * d_F)
 
     # formulate objective
     J = J + pars["optim_opts"]["penalty_F"] * Jp_f + pars["optim_opts"]["penalty_delta"] * Jp_delta
@@ -858,6 +1207,7 @@ def opt_mintime(reftrack: np.ndarray,
     ax_opt = ca.vertcat(*ax_opt)
     ay_opt = ca.vertcat(*ay_opt)
     ec_opt = ca.vertcat(*ec_opt)
+    dense_traj_opt = ca.vertcat(*dense_traj_opt) if use_awsim_skid else ca.DM.zeros(0, 6)
     if pars["pwr_params_mintime"]["pwr_behavior"]:
         machine.p_losses_opt = ca.vertcat(*machine.p_losses_opt)
         inverter.p_losses_opt = ca.vertcat(*inverter.p_losses_opt)
@@ -872,7 +1222,10 @@ def opt_mintime(reftrack: np.ndarray,
     nlp = {'f': J, 'x': w, 'g': g}
 
     # solver options
-    opts = {"expand": True,
+    # CasADi's LinearInterpolant used by the exact AWSIM wall SDF has no SX
+    # expansion implementation. Keep the NLP in MX form when that constraint
+    # is active; otherwise preserve TUM's faster expanded form.
+    opts = {"expand": wall_clearance_interp is None,
             "verbose": print_debug,
             "ipopt.max_iter": 2000,
             "ipopt.tol": 1e-7}
@@ -929,8 +1282,12 @@ def opt_mintime(reftrack: np.ndarray,
     # ------------------------------------------------------------------------------------------------------------------
 
     # helper function to extract solution for state variables, control variables, tire forces, time
-    f_sol = ca.Function('f_sol', [w], [x_opt, u_opt, tf_opt, dt_opt, ax_opt, ay_opt, ec_opt],
-                        ['w'], ['x_opt', 'u_opt', 'tf_opt', 'dt_opt', 'ax_opt', 'ay_opt', 'ec_opt'])
+    f_sol = ca.Function(
+        'f_sol', [w],
+        [x_opt, u_opt, tf_opt, dt_opt, ax_opt, ay_opt, ec_opt, dense_traj_opt],
+        ['w'],
+        ['x_opt', 'u_opt', 'tf_opt', 'dt_opt', 'ax_opt', 'ay_opt', 'ec_opt',
+         'dense_traj_opt'])
 
     if pars["pwr_params_mintime"]["pwr_behavior"]:
 
@@ -953,10 +1310,34 @@ def opt_mintime(reftrack: np.ndarray,
         pwr_comps = None
 
     # extract solution
-    x_opt, u_opt, tf_opt, dt_opt, ax_opt, ay_opt, ec_opt = f_sol(sol['x'])
+    x_opt, u_opt, tf_opt, dt_opt, ax_opt, ay_opt, ec_opt, dense_traj_opt = f_sol(sol['x'])
 
     # solution for state variables
     x_opt = np.reshape(x_opt, (N + 1, nx))
+    if use_awsim_skid:
+        # Export continuity-constrained mesh states only. Collocation states are
+        # internal polynomial samples; concatenating their interval endpoint
+        # with the next mesh state creates artificial curvature-rate spikes.
+        dense_traj_opt = np.asarray(dense_traj_opt).reshape((-1, 6))
+        _dense_seg = np.hypot(
+            np.diff(dense_traj_opt[:, 0]), np.diff(dense_traj_opt[:, 1]))
+        _dense_s = np.concatenate(([0.0], np.cumsum(_dense_seg)))
+        _dense_export = np.column_stack((_dense_s, dense_traj_opt))
+        np.savetxt(
+            os.path.join(export_path, "traj_nlp_dense.csv"),
+            _dense_export,
+            delimiter=",",
+            fmt="%.10f",
+            header="s_m,x_m,y_m,psi_rad,kappa_radpm,vx_mps,ax_mps2",
+            comments="",
+        )
+
+    if not lap1_opts:  # OSM_TO_RACELINE_LAP1_MODE
+        # persist the periodic state at s=0 (physical units) so a subsequent
+        # lap-1 solve can pin its terminal state to it.
+        import json as _bs_json
+        with open(os.path.join(export_path, "lap_boundary_state.json"), "w") as _bs_f:
+            _bs_json.dump([float(_bs_v) for _bs_v in x_opt[0, :5]], _bs_f)
 
     # solution for control variables
     u_opt = np.reshape(u_opt, (N, nu))

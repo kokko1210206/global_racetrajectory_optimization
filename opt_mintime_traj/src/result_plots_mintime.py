@@ -299,12 +299,14 @@ def result_plots_mintime(pars: dict,
         plt.step(s, f_drive / 1000, where="post")
         plt.step(s, f_brake / 1000, where='post')
         plt.step(s, (f_drive + f_brake) / 1000, where='post')
-        plt.plot(s, veh["power_max"] / (v * 1000), linewidth=0.5)
+        labels = [r'$\it{F_{drive}}$', r'$\it{F_{brake}}$',
+                  r'$\it{F_{drive}}$' + " + " + r'$\it{F_{brake}}$']
+        if veh["power_max"] is not None:
+            plt.plot(s, veh["power_max"] / (v * 1000), linewidth=0.5)
+            labels.append(r'$\it{F_{P_{max}}}$')
         plt.xlabel('distance ' + r'$\it{s}$' + ' in ' + r'$\it{m}$')
         plt.ylabel(r'$\it{F}$' + ' in ' + r'$\it{kN}$')
-        plt.legend([r'$\it{F_{drive}}$', r'$\it{F_{brake}}$',
-                    r'$\it{F_{drive}}$' + " + " + r'$\it{F_{brake}}$',
-                    r'$\it{F_{P_{max}}}$'], ncol=1, loc=4)
+        plt.legend(labels, ncol=1, loc=4)
         plt.grid()
         plt.show()
 
