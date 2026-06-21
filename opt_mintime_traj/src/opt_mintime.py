@@ -551,9 +551,10 @@ def opt_mintime(reftrack: np.ndarray,
     # ------------------------------------------------------------------------------------------------------------------
 
     _is_lap1 = pars["optim_opts"].get("lap1_mode", None) is not None
-    _v_min_mps = (closed_loop.get("lap1_v_min_mps", 1.0) if _is_lap1
-                  else closed_loop.get("periodic_v_min_mps", 1.0)
-                  + closed_loop.get("minimum_speed_numerical_margin_mps", 0.0))
+    _v_min_key = "lap1_v_min_mps" if _is_lap1 else "periodic_v_min_mps"
+    _v_min_mps = (
+        float(closed_loop.get(_v_min_key, 1.0))
+        + float(closed_loop.get("minimum_speed_numerical_margin_mps", 0.0)))
     v_min = float(_v_min_mps) / v_s                 # hard minimum velocity [m/s]
     v_max = (np.inf if pars["veh_params"]["v_max"] is None
              else pars["veh_params"]["v_max"] / v_s)  # None = no velocity cap
@@ -1127,6 +1128,12 @@ def opt_mintime(reftrack: np.ndarray,
             _sample_export = _dense_trajectory_sample(
                 _state_export, _control_export, _index_export)
             dense_traj_opt.append(_sample_export)
+            # The exported MPC CSV speed is constrained directly in the NLP.
+            # Postprocess may validate this value, but must not lift it after
+            # the fact.
+            g.append(_sample_export[4])
+            lbg.append([v_min * v_s])
+            ubg.append([v_max * v_s])
             _path_ay_export = _sample_export[3] * _sample_export[4] ** 2
             _, _force_ay_export = f_a(_state_export, _control_export)
             g.append(_path_ay_export)
