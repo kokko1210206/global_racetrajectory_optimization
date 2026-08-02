@@ -551,9 +551,10 @@ def opt_mintime(reftrack: np.ndarray,
     # ------------------------------------------------------------------------------------------------------------------
 
     _is_lap1 = pars["optim_opts"].get("lap1_mode", None) is not None
-    _v_min_mps = (closed_loop.get("lap1_v_min_mps", 1.0) if _is_lap1
-                  else closed_loop.get("periodic_v_min_mps", 1.0)
-                  + closed_loop.get("minimum_speed_numerical_margin_mps", 0.0))
+    _v_min_key = "lap1_v_min_mps" if _is_lap1 else "periodic_v_min_mps"
+    _v_min_mps = (
+        float(closed_loop.get(_v_min_key, 1.0))
+        + float(closed_loop.get("minimum_speed_numerical_margin_mps", 0.0)))
     v_min = float(_v_min_mps) / v_s                 # hard minimum velocity [m/s]
     v_max = (np.inf if pars["veh_params"]["v_max"] is None
              else pars["veh_params"]["v_max"] / v_s)  # None = no velocity cap
@@ -687,8 +688,9 @@ def opt_mintime(reftrack: np.ndarray,
     yaw_aware = bool(closed_loop.get(
         "yaw_aware_corridor",
         pars["optim_opts"].get("yaw_aware_corridor", False)))
-    fp_w = float(pars["optim_opts"].get("footprint_width_m",
-                                        pars["veh_params"]["width"]))
+    fp_w = float(closed_loop.get("footprint_width_m", None) or
+                 pars["optim_opts"].get("footprint_width_m",
+                                          pars["veh_params"]["width"]))
     fp_lf = float(pars["optim_opts"].get("footprint_lf_m",
                                          pars["veh_params"]["length"] / 2.0))
     fp_lr = float(pars["optim_opts"].get("footprint_lr_m",
@@ -762,6 +764,37 @@ def opt_mintime(reftrack: np.ndarray,
     n_max = (w_tr_left_interp(0) - corridor_backoff) / n_s
     n_min = n_min.__float__()
     n_max = n_max.__float__()
+    # OSM_TO_RACELINE_PERIODIC_HANDOVER: pin the periodic state to the
+    # cross-section nearest the end of Pathfinders' from-garage lap.
+    _handover_xy = closed_loop.get("periodic_handover_xy", None)
+    if _handover_xy is not None and not lap1_opts:
+        _hx, _hy = map(float, _handover_xy)
+        _rx = float(norm_x_interp(0))
+        _ry = float(norm_y_interp(0))
+        _refx = float(ref_x_interp(0))
+        _refy = float(ref_y_interp(0))
+        # TUM centre = reference - n * right_normal.
+        _handover_n = -((_hx - _refx) * _rx + (_hy - _refy) * _ry) / n_s
+        if _handover_n < n_min - 1e-9 or _handover_n > n_max + 1e-9:
+            raise RuntimeError(
+                'periodic handover lies outside the feasible corridor: '
+                f'n={_handover_n * n_s:.3f} m, '
+                f'bounds=[{n_min * n_s:.3f}, {n_max * n_s:.3f}] m')
+        n_min = _handover_n
+        n_max = _handover_n
+    _initial_n_guess = min(max(0.0, n_min), n_max)
+    _handover_yaw = closed_loop.get("periodic_handover_yaw_rad", None)
+    _handover_relative_yaw = 0.0
+    _initial_xi_guess = 0.0
+    if _handover_yaw is not None and not lap1_opts:
+        _rx = float(norm_x_interp(0))
+        _ry = float(norm_y_interp(0))
+        _ref_yaw = np.arctan2(_rx, -_ry)
+        _handover_relative_yaw = np.arctan2(
+            np.sin(float(_handover_yaw) - _ref_yaw),
+            np.cos(float(_handover_yaw) - _ref_yaw))
+        _initial_xi_guess = min(max(
+            _handover_relative_yaw / xi_s, xi_min), xi_max)
     if pars["pwr_params_mintime"]["pwr_behavior"]:
         lbw.append([v_min, beta_min, omega_z_min, n_min, xi_min,
                     machine.temp_min, batt.temp_min, inverter.temp_min,
@@ -771,7 +804,7 @@ def opt_mintime(reftrack: np.ndarray,
                     machine.temp_max, batt.temp_max, inverter.temp_max,
                     radiators.temp_cool_mi_max, radiators.temp_cool_b_max,
                     batt.soc_max])
-        w0.append([v_guess, 0.0, 0.0, 0.0, 0.0,
+        w0.append([v_guess, 0.0, 0.0, _initial_n_guess, _initial_xi_guess,
                    machine.temp_guess, batt.temp_guess, inverter.temp_guess,
                    radiators.temp_cool_mi_guess, radiators.temp_cool_b_guess,
                    batt.soc_guess])
@@ -817,7 +850,14 @@ def opt_mintime(reftrack: np.ndarray,
         else:
             lbw.append([v_min, beta_min, omega_z_min, n_min, xi_min])
             ubw.append([v_max, beta_max, omega_z_max, n_max, xi_max])
-            w0.append([v_guess, 0.0, 0.0, 0.0, 0.0])
+            w0.append([v_guess, 0.0, 0.0, _initial_n_guess, _initial_xi_guess])
+    # OSM_TO_RACELINE_PERIODIC_HANDOVER_HEADING: the exported
+    # velocity heading is psi_ref + xi + beta. Match it to the final
+    # quaternion of Pathfinders' from-garage trajectory.
+    if _handover_yaw is not None and not lap1_opts:
+        g.append(Xk[1] * beta_s + Xk[4] * xi_s)
+        lbg.append([_handover_relative_yaw])
+        ubg.append([_handover_relative_yaw])
     x_opt.append(Xk * x_s)
     _append_footprint_constraints(Xk, 0)
     mesh_states.append(Xk)
@@ -1127,6 +1167,12 @@ def opt_mintime(reftrack: np.ndarray,
             _sample_export = _dense_trajectory_sample(
                 _state_export, _control_export, _index_export)
             dense_traj_opt.append(_sample_export)
+            # The exported MPC CSV speed is constrained directly in the NLP.
+            # Postprocess may validate this value, but must not lift it after
+            # the fact.
+            g.append(_sample_export[4])
+            lbg.append([v_min * v_s])
+            ubg.append([v_max * v_s])
             _path_ay_export = _sample_export[3] * _sample_export[4] ** 2
             _, _force_ay_export = f_a(_state_export, _control_export)
             g.append(_path_ay_export)
